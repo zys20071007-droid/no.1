@@ -1,0 +1,30 @@
+scroll:
+  gain: -120.0
+  min_interval_sec: 0.03
+
+# 單次觸發手勢／事件映射
+# type 支援:
+#   - hotkey: keys 清單（如 ["alt", "tab"] 或 ["alt", "shift", "tab"]）
+#   - media: key 支援 "play_pause" | "volume_up" | "volume_down" | "mute"
+#   - launch_app: command 可為字串或參數清單（例如 "calc.exe" 或 "notepad.exe"）
+bindings:
+  SWIPE_RIGHT:
+    type: hotkey
+    keys: ["alt", "tab"]
+    label: "Next Window"
+
+  SWIPE_LEFT:
+    type: hotkey
+    keys: ["alt", "shift", "tab"]
+    label: "Prev Window"
+
+  PEACE:
+    type: media
+    key: "play_pause"
+    label: "Media Play/Pause"
+
+    #範例：若想用手勢開記事本或計算機，取消下方註解即可
+    FIST_APP:
+    type: launch_app
+    command: "notepad.exe"
+    label: "Open Notepad"

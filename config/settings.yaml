@@ -1,0 +1,17 @@
+camera:
+  device_index: 0
+  width: 1280
+  height: 720
+  target_fps: 30
+roi:
+  rect:
+  - 94
+  - 72
+  - 569
+  - 418
+  polygon: []
+fsm:
+  arming_hold_sec: 0.5
+  cooldown_sec: 0.7
+  idle_timeout_sec: 5.0
+  missing_frame_tolerance: 5
