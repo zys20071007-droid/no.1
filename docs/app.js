@@ -21,14 +21,15 @@ let triggerCount = 0;
 let armStartTime = 0;
 let cooldownEndTime = 0;
 let lastActiveTime = 0;
-let palmHistory = []; // 儲存最近幾幀的 { x, t } 判斷揮動
+let palmHistory = [];
+let prevTwoHandsDist = null;
 
-const ARM_HOLD_MS = 600;       // 張開手掌維持 0.6 秒啟動
-const COOLDOWN_MS = 800;       // 單次指令觸發後冷卻 0.8 秒
-const IDLE_TIMEOUT_MS = 6000;  // 6 秒無操作自動退回 IDLE
+const ARM_HOLD_MS = 600;
+const COOLDOWN_MS = 800;
+const IDLE_TIMEOUT_MS = 6000;
 
 // ROI 有效操作區域（對應 960x540 Canvas）
-const roi = { x: 240, y: 70, w: 480, h: 400 };
+const roi = { x: 200, y: 60, w: 560, h: 420 };
 const STATE_COLOR = {
   IDLE: "#9ca3af",
   ARMING: "#facc15",
@@ -36,18 +37,17 @@ const STATE_COLOR = {
   COOLDOWN: "#38bdf8",
 };
 
-// 初始化 MediaPipe Hands
+// 初始化 MediaPipe Hands（鎖定穩定版本並開啟雙手偵測 maxNumHands: 2）
 const hands = new Hands({
-  locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`,
+  locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/${file}`,
 });
 hands.setOptions({
-  maxNumHands: 1,
+  maxNumHands: 2,
   modelComplexity: 1,
   minDetectionConfidence: 0.55,
   minTrackingConfidence: 0.5,
 });
 
-// 判斷靜態手勢（五指伸直 / 握拳 / 剪刀手）
 function classifyStaticGesture(lms) {
   const indexUp = lms[8].y < lms[6].y;
   const middleUp = lms[12].y < lms[10].y;
@@ -61,7 +61,6 @@ function classifyStaticGesture(lms) {
   return "OTHER";
 }
 
-// 判斷動態左右揮動
 function detectSwipe(palmX, now) {
   palmHistory.push({ x: palmX, t: now });
   palmHistory = palmHistory.filter((item) => now - item.t <= 350);
@@ -99,86 +98,134 @@ hands.onResults((results) => {
   ctx.drawImage(results.image, -canvas.width, 0, canvas.width, canvas.height);
   ctx.restore();
 
-  let handInRoi = false;
-  let staticGesture = "NONE";
-  let dynamicEvent = null;
+  const inRoiHands = [];
 
-  // 2. 處理手部關鍵點與鏡像 X 座標校正
+  // 2. 走訪所有偵測到的手（最多 2 隻）
   if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
-    const rawLms = results.multiHandLandmarks[0];
-    const lms = rawLms.map((lm) => ({ ...lm, x: 1 - lm.x }));
+    for (let i = 0; i < results.multiHandLandmarks.length; i++) {
+      const rawLms = results.multiHandLandmarks[i];
+      const lms = rawLms.map((lm) => ({ ...lm, x: 1 - lm.x }));
 
-    drawConnectors(ctx, lms, HAND_CONNECTIONS, { color: "#00ffcc", lineWidth: 2 });
-    drawLandmarks(ctx, lms, { color: "#ff3366", lineWidth: 1, radius: 3 });
+      drawConnectors(ctx, lms, HAND_CONNECTIONS, { color: "#00ffcc", lineWidth: 2 });
+      drawLandmarks(ctx, lms, { color: "#ff3366", lineWidth: 1, radius: 3 });
 
-    // 掌心中心點（手腕 0 與中指根部 9 中點）
-    const palmX = ((lms[0].x + lms[9].x) * 0.5) * canvas.width;
-    const palmY = ((lms[0].y + lms[9].y) * 0.5) * canvas.height;
+      const palmX = ((lms[0].x + lms[9].x) * 0.5) * canvas.width;
+      const palmY = ((lms[0].y + lms[9].y) * 0.5) * canvas.height;
 
-    handInRoi =
-      palmX >= roi.x &&
-      palmX <= roi.x + roi.w &&
-      palmY >= roi.y &&
-      palmY <= roi.y + roi.h;
+      const inside =
+        palmX >= roi.x &&
+        palmX <= roi.x + roi.w &&
+        palmY >= roi.y &&
+        palmY <= roi.y + roi.h;
 
-    ctx.beginPath();
-    ctx.arc(palmX, palmY, 7, 0, 2 * Math.PI);
-    ctx.fillStyle = handInRoi ? "#22c55e" : "#ef4444";
-    ctx.fill();
+      ctx.beginPath();
+      ctx.arc(palmX, palmY, 7, 0, 2 * Math.PI);
+      ctx.fillStyle = inside ? "#22c55e" : "#ef4444";
+      ctx.fill();
 
-    if (handInRoi) {
-      staticGesture = classifyStaticGesture(lms);
-      if (state === "ACTIVE") {
-        dynamicEvent = detectSwipe(palmX, now);
+      // 顯示左右手標籤（因畫面鏡像，依畫面左右位置輔助標註）
+      const rawLabel =
+        results.multiHandedness && results.multiHandedness[i]
+          ? results.multiHandedness[i].label
+          : "Hand";
+      const displaySide = rawLabel === "Left" ? "Right" : rawLabel === "Right" ? "Left" : rawLabel;
+      ctx.fillStyle = "#ffffff";
+      ctx.font = "14px sans-serif";
+      ctx.fillText(displaySide, palmX + 10, palmY - 10);
+
+      if (inside) {
+        inRoiHands.push({
+          side: displaySide,
+          palmX,
+          palmY,
+          gesture: classifyStaticGesture(lms),
+        });
       }
     }
   }
 
-  // 3. 意圖狀態機更新
-  if (!handInRoi) {
+  // 3. 判斷單手／雙手手勢與狀態機
+  let displayGesture = "NONE";
+  let dynamicEvent = null;
+
+  if (inRoiHands.length === 0) {
     state = "IDLE";
     palmHistory = [];
-  } else if (state === "IDLE") {
-    if (staticGesture === "OPEN_PALM") {
-      state = "ARMING";
-      armStartTime = now;
-      logBanner.textContent = "偵測到啟動手勢，請保持張開手掌...";
+    prevTwoHandsDist = null;
+  } else {
+    // 若 ROI 內有兩隻手，優先計算雙手距離變化（張開放大 / 合攏縮小）
+    if (inRoiHands.length === 2) {
+      const dx = inRoiHands[0].palmX - inRoiHands[1].palmX;
+      const dy = inRoiHands[0].palmY - inRoiHands[1].palmY;
+      const dist = Math.hypot(dx, dy);
+
+      if (state === "ACTIVE" && prevTwoHandsDist !== null) {
+        const diff = dist - prevTwoHandsDist;
+        if (diff > 35) {
+          dynamicEvent = "ZOOM_IN (雙手張開)";
+        } else if (diff < -35) {
+          dynamicEvent = "ZOOM_OUT (雙手合攏)";
+        }
+      }
+      prevTwoHandsDist = dist;
+    } else {
+      prevTwoHandsDist = null;
     }
-  } else if (state === "ARMING") {
-    if (staticGesture !== "OPEN_PALM") {
-      state = "IDLE";
-    } else if (now - armStartTime >= ARM_HOLD_MS) {
-      state = "ACTIVE";
-      lastActiveTime = now;
-      palmHistory = [];
-      logBanner.textContent = "已進入操作模式 (ACTIVE)！可左右揮動、比耶(PEACE)或握拳退出。";
+
+    // 主控手（取第一隻在 ROI 內的手）
+    const primary = inRoiHands[0];
+    displayGesture =
+      inRoiHands.length === 2
+        ? `2 HANDS (${inRoiHands[0].gesture} + ${inRoiHands[1].gesture})`
+        : `${primary.side}: ${primary.gesture}`;
+
+    if (state === "ACTIVE" && !dynamicEvent && inRoiHands.length === 1) {
+      dynamicEvent = detectSwipe(primary.palmX, now);
     }
-  } else if (state === "ACTIVE") {
-    if (staticGesture === "FIST") {
-      state = "IDLE";
-      logBanner.textContent = "偵測到握拳停止手勢，已退回待機 (IDLE)。";
-    } else if (now - lastActiveTime > IDLE_TIMEOUT_MS) {
-      state = "IDLE";
-      logBanner.textContent = "操作逾時，已自動退回待機 (IDLE)。";
-    } else if (dynamicEvent === "SWIPE_RIGHT" || dynamicEvent === "SWIPE_LEFT" || staticGesture === "PEACE") {
-      const cmd = dynamicEvent || staticGesture;
-      triggerCount += 1;
-      countLabel.textContent = String(triggerCount);
-      state = "COOLDOWN";
-      cooldownEndTime = now + COOLDOWN_MS;
-      logBanner.textContent = `成功觸發指令：【${cmd}】（累計 ${triggerCount} 次）`;
-    }
-  } else if (state === "COOLDOWN") {
-    if (now >= cooldownEndTime) {
-      state = "ACTIVE";
-      lastActiveTime = now;
-      palmHistory = [];
+
+    // 狀態轉移
+    if (state === "IDLE") {
+      if (inRoiHands.some((h) => h.gesture === "OPEN_PALM")) {
+        state = "ARMING";
+        armStartTime = now;
+        logBanner.textContent = "偵測到啟動手勢，請保持張開手掌...";
+      }
+    } else if (state === "ARMING") {
+      if (!inRoiHands.some((h) => h.gesture === "OPEN_PALM")) {
+        state = "IDLE";
+      } else if (now - armStartTime >= ARM_HOLD_MS) {
+        state = "ACTIVE";
+        lastActiveTime = now;
+        palmHistory = [];
+        logBanner.textContent = "已進入操作模式 (ACTIVE)！支援單手揮動／比耶、雙手張合縮放，握拳退出。";
+      }
+    } else if (state === "ACTIVE") {
+      if (inRoiHands.some((h) => h.gesture === "FIST")) {
+        state = "IDLE";
+        logBanner.textContent = "偵測到握拳停止手勢，已退回待機 (IDLE)。";
+      } else if (now - lastActiveTime > IDLE_TIMEOUT_MS) {
+        state = "IDLE";
+        logBanner.textContent = "操作逾時，已自動退回待機 (IDLE)。";
+      } else if (dynamicEvent || primary.gesture === "PEACE") {
+        const cmd = dynamicEvent || primary.gesture;
+        triggerCount += 1;
+        countLabel.textContent = String(triggerCount);
+        state = "COOLDOWN";
+        cooldownEndTime = now + COOLDOWN_MS;
+        logBanner.textContent = `成功觸發指令：【${cmd}】（累計 ${triggerCount} 次）`;
+      }
+    } else if (state === "COOLDOWN") {
+      if (now >= cooldownEndTime) {
+        state = "ACTIVE";
+        lastActiveTime = now;
+        palmHistory = [];
+      }
     }
   }
 
   // 4. 更新介面與繪製 ROI 框線
   stateLabel.textContent = state;
-  gestureLabel.textContent = dynamicEvent || staticGesture;
+  gestureLabel.textContent = dynamicEvent || displayGesture;
 
   ctx.strokeStyle = STATE_COLOR[state] || "#9ca3af";
   ctx.lineWidth = state === "ACTIVE" ? 4 : 2.5;
@@ -197,6 +244,8 @@ async function processLoop() {
     isProcessing = true;
     try {
       await hands.send({ image: video });
+    } catch (err) {
+      logBanner.textContent = `模型推論異常：${err.message}`;
     } finally {
       isProcessing = false;
     }
@@ -214,7 +263,7 @@ async function startCamera() {
     await video.play();
     btnStart.disabled = true;
     btnStop.disabled = false;
-    logBanner.textContent = "模型載入完成，請將張開手掌伸入中央方框內。";
+    logBanner.textContent = "雙手辨識模型已啟動，請將單手或雙手伸入框內測試。";
     processLoop();
   } catch (err) {
     logBanner.textContent = `無法開啟攝影機：${err.message}`;
@@ -239,6 +288,7 @@ btnReset.addEventListener("click", () => {
   state = "IDLE";
   triggerCount = 0;
   palmHistory = [];
+  prevTwoHandsDist = null;
   stateLabel.textContent = "IDLE";
   gestureLabel.textContent = "NONE";
   countLabel.textContent = "0";
