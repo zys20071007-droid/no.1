@@ -2,13 +2,13 @@ camera:
   device_index: 0
   width: 1280
   height: 720
-  target_fps: 30
+  target_fps: 60
 roi:
   rect:
-  - 94
-  - 72
-  - 569
-  - 418
+  - 48
+  - 70
+  - 565
+  - 433
   polygon: []
 fsm:
   arming_hold_sec: 0.5

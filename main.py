@@ -14,23 +14,27 @@ from benchmark.logger import SessionLogger
 
 def load_config(path: str = "config/settings.yaml") -> dict:
     with open(path, "r", encoding="utf-8") as f:
-        return yaml.safe_load(f)
+        return yaml.safe_load(f) or {}
 
 
 def main():
     cfg_path = "config/settings.yaml"
     cfg = load_config(cfg_path)
-    cam_cfg = cfg["camera"]
-    roi_cfg = cfg["roi"]
+    cam_cfg = cfg.get("camera", {})
+    roi_cfg = cfg.get("roi", {})
     fsm_cfg = cfg.get("fsm", {})
 
     cam = CameraWorker(
-        device_index=cam_cfg["device_index"],
-        width=cam_cfg["width"],
-        height=cam_cfg["height"],
+        device_index=cam_cfg.get("device_index", 0),
+        width=cam_cfg.get("width", 1280),
+        height=cam_cfg.get("height", 720),
     )
-    roi = ROIManager(rect=roi_cfg["rect"], polygon=roi_cfg.get("polygon"), config_path=cfg_path)
-    tracker = HandTracker(max_num_hands=1)
+    roi = ROIManager(
+        rect=roi_cfg.get("rect", [320, 120, 960, 600]),
+        polygon=roi_cfg.get("polygon", []),
+        config_path=cfg_path,
+    )
+    tracker = HandTracker(max_num_hands=2)
     extractor = FeatureExtractor()
     analyzer = TemporalAnalyzer()
     fsm = IntentFSM(
@@ -51,7 +55,7 @@ def main():
 
     window_name = "Vision Intent HCI - Pipeline"
     cv2.namedWindow(window_name)
-    latest_shape = {"shape": (cam_cfg["height"], cam_cfg["width"], 3)}
+    latest_shape = {"shape": (cam_cfg.get("height", 720), cam_cfg.get("width", 1280), 3)}
 
     def on_mouse(event, x, y, flags, param):
         status = roi.handle_mouse_event(event, x, y, frame_shape=latest_shape["shape"])
@@ -81,15 +85,17 @@ def main():
             prev_time = now
 
             cropped, offset = roi.crop_for_inference(frame)
-            landmarks_list, results = tracker.detect(cropped)
+            hands_data, results = tracker.detect(cropped)
 
             hand_in_roi = False
             static_gesture = "NONE"
             dynamic_event = None
             palm_delta = (0.0, 0.0)
 
-            if landmarks_list:
-                feat = extractor.extract(landmarks_list[0])
+            if hands_data:
+                primary_hand = hands_data[0]
+                landmarks = primary_hand["landmarks"] if isinstance(primary_hand, dict) else primary_hand
+                feat = extractor.extract(landmarks)
                 nx, ny = feat["palm_center"]
                 ch, cw = cropped.shape[:2]
                 gx, gy = roi.to_global_point(nx, ny, cw, ch, offset)
