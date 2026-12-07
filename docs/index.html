@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>視覺辨識與空間區域互動 — 網頁版展示</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <main class="container">
+    <h1>視覺辨識與空間區域互動（Web Demo）</h1>
+    <p class="subtitle">網頁端 ROI 空間框選、狀態切換與互動測試介面</p>
+
+    <div class="controls">
+      <button id="btnStart" type="button">啟動鏡頭</button>
+      <button id="btnStop" type="button" disabled>停止鏡頭</button>
+      <button id="btnArm" type="button">模擬啟動手勢 (ACTIVE)</button>
+      <button id="btnTrigger" type="button">測試單次指令</button>
+      <button id="btnReset" type="button">重設 (IDLE)</button>
+    </div>
+
+    <div class="status-bar">
+      <span>狀態：<strong id="stateLabel">IDLE</strong></span>
+      <span>手勢／事件：<strong id="gestureLabel">NONE</strong></span>
+      <span>觸發次數：<strong id="countLabel">0</strong></span>
+    </div>
+
+    <div class="stage">
+      <video id="video" playsinline muted></video>
+      <canvas id="overlay" width="960" height="540"></canvas>
+    </div>
+
+    <p id="logBanner" class="banner">等待操作中……</p>
+  </main>
+
+  <script src="./app.js"></script>
+</body>
+</html>
