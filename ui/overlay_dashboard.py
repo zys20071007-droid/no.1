@@ -46,7 +46,7 @@ class OverlayDashboard:
         cv2.rectangle(frame, (0, h - 32), (w, h), (20, 24, 32), -1)
         cv2.putText(
             frame,
-            "OpenPalm(0.5s)=Activate | Swipe=Window | Peace=Media | Point=Scroll | Fist=Exit | [P]Poly [C]Reset [Q]Quit",
+            "OpenPalm(0.5s)=Activate | Swipe=Window | Pinch=Play/Pause | PointSwipe=Scroll | TwoHands=Zoom | Fist=Exit | [P]Poly [C]Reset [Q]Quit",
             (14, h - 10),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.48,
