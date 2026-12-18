@@ -44,4 +44,4 @@ vision_intent_hci/
 ├── models/                    # MediaPipe 模型檔存放目錄（需自行下載 hand_landmarker.task）
 ├── main.py                    # 主程式入口（完整視覺辨識與意圖控制管線）
 ├── run_quick_action.py        # 動作執行器（OSExecutor）獨立測試腳本
-└── requirements.txt           # Python 相依套件清單
+└── requirements.txt           # Python 相依套件清單git push origin main
