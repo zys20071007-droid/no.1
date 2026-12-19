@@ -10,6 +10,9 @@ const gestureLabel = document.getElementById("gestureLabel");
 const countLabel = document.getElementById("countLabel");
 const fpsLabel = document.getElementById("fpsLabel");
 const logBanner = document.getElementById("logBanner");
+const commandLabel = document.getElementById("commandLabel");
+const zoomLabel = document.getElementById("zoomLabel");
+const scrollLabel = document.getElementById("scrollLabel");
 
 let stream = null;
 let rafId = null;
@@ -20,8 +23,71 @@ let triggerCount = 0;
 let armStartTime = 0;
 let cooldownEndTime = 0;
 let lastActiveTime = 0;
-let palmHistory = [];
 let prevTwoHandsDist = null;
+let smoothOkDist = null;    // 雙手 OK 距離 EMA
+let okZoomActive = false;   // 雙手 OK 縮放進行中
+let zoomScale = 1.0;
+let scrollOffset = 0;
+let pinchWasActive = false;
+let lastCommand = "—";
+let lastCommandTime = 0;
+// 動作隔離：兩種模式用不同手勢組合，互斥不搶，同一隻右手不再同時判左右＋上下
+// 捲動模式：左手張掌（開關）＋右手 OK 上下移，只捲動、左右位移完全不切卡
+// 切卡模式：左手 OK（開關）＋右手張掌左右移，只切卡、上下位移完全不捲動
+let scrollSince = 0, scrollOn = false, scrollLostAt = 0; // 左張掌開關
+let cardSince = 0, cardOn = false, cardLostAt = 0;       // 左 OK 開關
+let horizSmooth = null, horizPrev = null, horizAccum = 0, horizLastMoveAt = 0; // 只屬切卡模式
+let vertSmooth = null, vertPrev = null, vertLastMoveAt = 0;                    // 只屬捲動模式
+let rightMoving = false;    // 右手正在移動（捲動或切卡模式其一）
+let movingMode = null;      // "scroll" | "card" | null，目前生效的隔離模式
+let swipeOn = false;        // （舊切卡模式旗標，保留相容 reset）
+let smoothSwipePalm = null; let prevSwipePalm = null;
+let lastDelta = {x:0,y:0};
+const MODIFIER_HOLD_MS = 250;
+const HORIZ_EMA = 0.28, HORIZ_DEADZONE = 2.5, HORIZ_PAUSE_MS = 600; // 左右獨立參數
+const VERT_EMA = 0.28, VERT_DEADZONE = 2.5; // 上下獨立參數
+const SCROLL_GAIN = 2.0;
+const MAX_SCROLL_PER_FRAME = 26;
+const CARD_SWITCH_PX = 110;
+let focusIndex = 0;
+let confirmCount = 0;
+const demoCards = () => Array.from(document.querySelectorAll(".demo-card"));
+function selectCard(i) {
+  const cards = demoCards(); if (!cards.length) return;
+  focusIndex = (i + cards.length) % cards.length;
+  cards.forEach((c, idx) => c.classList.toggle("selected", idx === focusIndex));
+  const label = document.getElementById("focusLabel");
+  if (label) label.textContent = cards[focusIndex].dataset.title;
+  // 只捲卡片列本身，不 scrollIntoView，避免整頁跟著跳動抖動
+  const row = document.getElementById("cardRow");
+  if (row) row.scrollTo({ left: cards[focusIndex].offsetLeft - 16, behavior: "smooth" });
+}
+function applyWebCommand(cmd) {
+  const cards = demoCards();
+  if (cmd === "PINCH" && cards[focusIndex]) {
+    confirmCount += 1;
+    cards[focusIndex].classList.add("confirmed");
+    const btn = cards[focusIndex].querySelector(".card-btn");
+    if (btn) btn.click();
+    const cl = document.getElementById("confirmLabel");
+    if (cl) cl.textContent = String(confirmCount);
+  } else if (cmd === "SWIPE_RIGHT") selectCard(focusIndex + 1); // 往右移切下一張
+  else if (cmd === "SWIPE_LEFT") selectCard(focusIndex - 1); // 往左移切上一張
+  else if (cmd === "POINT_SCROLL_DOWN" || cmd === "POINT_SCROLL_UP") {
+    const box = document.getElementById("scrollBox");
+    const dy = cmd.endsWith("DOWN") ? 160 : -160;
+    if (box) box.scrollBy({ top: dy, behavior: "smooth" }); // 不捲整頁，避免畫面抖動
+  } else if (cmd === "TWO_HAND_SPREAD" || cmd === "TWO_HAND_CLOSE") {
+    const z = document.getElementById("zoomContent");
+    if (z) z.style.transform = `scale(${zoomScale})`;
+  }
+}
+document.querySelectorAll(".demo-card").forEach((card, idx) => {
+  card.addEventListener("click", () => selectCard(idx));
+  const btn = card.querySelector(".card-btn");
+  if (btn) btn.addEventListener("click", (e) => { e.stopPropagation(); selectCard(idx); card.classList.add("confirmed"); });
+});
+selectCard(0);
 
 const ARM_HOLD_MS = 600;
 const COOLDOWN_MS = 800;
@@ -45,33 +111,111 @@ hands.setOptions({
   minTrackingConfidence: 0.5,
 });
 
+function fingerExtended(lms, tip, pip) {
+  // 伸直判定放寬：指尖比 PIP 關節離手腕遠，或指尖明顯高於 PIP 都算，
+  // 手稍微傾斜、指向上下移動時不再整幀失效。
+  const dTip = Math.hypot(lms[tip].x - lms[0].x, lms[tip].y - lms[0].y);
+  const dPip = Math.hypot(lms[pip].x - lms[0].x, lms[pip].y - lms[0].y) || 0.001;
+  return dTip > dPip * 1.12 || lms[tip].y < lms[pip].y - 0.02;
+}
 function classifyStaticGesture(lms) {
-  const indexUp = lms[8].y < lms[6].y;
-  const middleUp = lms[12].y < lms[10].y;
-  const ringUp = lms[16].y < lms[14].y;
-  const pinkyUp = lms[20].y < lms[18].y;
+  const indexUp = fingerExtended(lms, 8, 6);
+  const middleUp = fingerExtended(lms, 12, 10);
+  const ringUp = fingerExtended(lms, 16, 14);
+  const pinkyUp = fingerExtended(lms, 20, 18);
   const upCount = [indexUp, middleUp, ringUp, pinkyUp].filter(Boolean).length;
+  const otherUp = [middleUp, ringUp, pinkyUp].filter(Boolean).length;
 
+  const palmScale = Math.hypot(lms[9].x - lms[0].x, lms[9].y - lms[0].y) || 0.001;
+  const pinchDist = Math.hypot(lms[4].x - lms[8].x, lms[4].y - lms[8].y) / palmScale;
+  // POINT 優先於 PINCH：食指伸直、其餘至多一指微翹就算，
+  // 避免拇指靠近食指時被捏合搶走。
+  if (indexUp && otherUp <= 1 && upCount < 4) return "POINT";
+  // OK：拇指與食指成圈（距離近、食指彎曲不伸直），中/無名/小指伸直。
+  // 須在 PINCH 之前判，否則會被捏合吃掉；OK 只負責移動/縮放，永不當捏合確認。
+  if (pinchDist < 0.35 && !indexUp && middleUp && ringUp && pinkyUp) return "OK";
+  if (pinchDist < 0.35 && middleUp && ringUp) return "PINCH";
   if (upCount >= 4) return "OPEN_PALM";
   if (upCount === 0) return "FIST";
   if (indexUp && middleUp && !ringUp && !pinkyUp) return "PEACE";
   return "OTHER";
 }
 
-function detectSwipe(palmX, now) {
-  palmHistory.push({ x: palmX, t: now });
-  palmHistory = palmHistory.filter((item) => now - item.t <= 350);
-  if (palmHistory.length < 4) return null;
+function resetScrollAnchor(){ vertSmooth=vertPrev=null; if(movingMode==="scroll"){movingMode=null; rightMoving=false;} vertLastMoveAt=0; }
+function resetCardAnchor(){ horizSmooth=horizPrev=null; horizAccum=0; horizLastMoveAt=0; if(movingMode==="card"){movingMode=null; rightMoving=false;} }
+function resetTwoHandAnchor(){ resetScrollAnchor(); resetCardAnchor(); lastDelta={x:0,y:0}; rightMoving=false; movingMode=null; }
+function resetSwipeAnchor(){ smoothSwipePalm=null; prevSwipePalm=null; horizAccum=0; swipeOn=false; }
+function stopAllModes(){ scrollOn=false; scrollSince=0; scrollLostAt=0; cardOn=false; cardSince=0; cardLostAt=0; resetTwoHandAnchor(); resetSwipeAnchor(); }
+// 動作隔離分工（互斥）：
+// 捲動模式＝左手張掌開關 ON ＋ 右手 OK，只讀垂直位移連續捲動，水平位移不累積、不切卡。
+// 切卡模式＝左手 OK 開關 ON ＋ 右手張掌，只讀水平位移累積 110px 切卡，垂直位移不捲動。
+// 左手手勢決定模式，兩模式不可能同時 ON；切換左手手勢立刻關閉舊模式並清錨點/累積。
+// 雙手都 OK＝縮放（外層優先），右手捏合＝確認，皆與上述兩模式分開。
+function handleTwoHand(handsInRoi, now){
+  const left = handsInRoi.find(h=>h.side==="Left");
+  const right = handsInRoi.find(h=>h.side==="Right");
+  if(left && left.gesture==="FIST"){ stopAllModes(); smoothOkDist=null; okZoomActive=false; return "STOP"; }
+  const leftPalm = !!(left && left.gesture==="OPEN_PALM"); // 捲動模式開關
+  const leftOk   = !!(left && left.gesture==="OK");        // 切卡模式開關
+  // 左手改比另一模式的開關手勢：立刻隔離切換，舊模式關閉、錨點與累積全清，不重疊
+  if(leftOk && (scrollOn || scrollSince)){ scrollOn=false; scrollSince=0; scrollLostAt=0; resetScrollAnchor(); }
+  if(leftPalm && (cardOn || cardSince)){ cardOn=false; cardSince=0; cardLostAt=0; resetCardAnchor(); }
+  // 捲動模式開關（左張掌維持 0.25 秒 ON；短暫遺失 350ms 內不掉，左手放下/改手勢則關）
+  if(leftPalm){
+    if(!scrollSince) scrollSince=now;
+    if(now-scrollSince>=MODIFIER_HOLD_MS) scrollOn=true;
+    scrollLostAt=0;
+  } else if(scrollOn && !leftOk){
+    if(!scrollLostAt) scrollLostAt=now;
+    if(now-scrollLostAt>350){ scrollOn=false; scrollSince=0; resetScrollAnchor(); }
+  } else if(!leftPalm) scrollSince=0;
+  // 切卡模式開關（左 OK 維持 0.25 秒 ON；同上）
+  if(leftOk){
+    if(!cardSince) cardSince=now;
+    if(now-cardSince>=MODIFIER_HOLD_MS) cardOn=true;
+    cardLostAt=0;
+  } else if(cardOn && !leftPalm){
+    if(!cardLostAt) cardLostAt=now;
+    if(now-cardLostAt>350){ cardOn=false; cardSince=0; resetCardAnchor(); }
+  } else if(!leftOk) cardSince=0;
+  if(!right){ resetTwoHandAnchor(); return null; }
+  if(state==="COOLDOWN"){ resetTwoHandAnchor(); return null; }
 
-  const dx = palmX - palmHistory[0].x;
-  if (dx > 130) {
-    palmHistory = [];
-    return "SWIPE_RIGHT";
+  // 捲動模式：左張掌 ON ＋ 右手 OK —— 只判上下，左右位移完全忽略（不累積切卡）
+  if(scrollOn && !cardOn){
+    if(right.gesture!=="OK"){ resetScrollAnchor(); lastDelta={x:0,y:0}; return null; }
+    movingMode="scroll"; rightMoving=true; lastActiveTime=now;
+    if(!vertSmooth){ vertSmooth={y:right.palmY}; vertPrev={...vertSmooth}; return null; }
+    vertSmooth.y += (right.palmY-vertSmooth.y)*VERT_EMA;
+    let dy=vertSmooth.y-vertPrev.y; vertPrev={...vertSmooth};
+    if(Math.abs(dy)<VERT_DEADZONE) dy=0;
+    if(dy!==0) vertLastMoveAt=now;
+    lastDelta={x:0,y:dy}; // 水平分量不記錄、不累積，動作隔離
+    if(dy!==0){
+      const box=document.getElementById("scrollBox");
+      const amt=Math.max(-MAX_SCROLL_PER_FRAME,Math.min(MAX_SCROLL_PER_FRAME,-dy*SCROLL_GAIN));
+      if(box) box.scrollTop += amt;
+      scrollOffset += Math.round(amt);
+    }
+    return null;
   }
-  if (dx < -130) {
-    palmHistory = [];
-    return "SWIPE_LEFT";
+  // 切卡模式：左 OK ON ＋ 右手張掌 —— 只判左右，上下位移完全忽略（不捲動）
+  if(cardOn && !scrollOn){
+    if(right.gesture!=="OPEN_PALM"){ resetCardAnchor(); lastDelta={x:0,y:0}; return null; }
+    movingMode="card"; rightMoving=true; lastActiveTime=now;
+    if(!horizSmooth){ horizSmooth={x:right.palmX}; horizPrev={...horizSmooth}; return null; }
+    horizSmooth.x += (right.palmX-horizSmooth.x)*HORIZ_EMA;
+    let dx=horizSmooth.x-horizPrev.x; horizPrev={...horizSmooth};
+    if(Math.abs(dx)<HORIZ_DEADZONE) dx=0;
+    if(dx!==0){ horizLastMoveAt=now; horizAccum+=dx; }
+    else if(horizAccum && now-horizLastMoveAt>HORIZ_PAUSE_MS) horizAccum=0;
+    lastDelta={x:dx,y:0}; // 垂直分量不記錄、不捲動，動作隔離
+    if(horizAccum>=CARD_SWITCH_PX){ horizAccum=0; return "SWIPE_RIGHT"; } // 往右移切下一張
+    if(horizAccum<=-CARD_SWITCH_PX){ horizAccum=0; return "SWIPE_LEFT"; } // 往左移切上一張
+    return null;
   }
+  // 兩模式皆未 ON（或異常同時 ON）：不判任何移動，清錨點防殘留
+  resetTwoHandAnchor();
   return null;
 }
 
@@ -133,6 +277,11 @@ hands.onResults((results) => {
           palmX,
           palmY,
           gesture: classifyStaticGesture(lms),
+          indexX: lms[8].x * canvas.width,
+          indexY: lms[8].y * canvas.height,
+          indexExtended: fingerExtended(lms, 8, 6),
+          okX: ((lms[4].x + lms[8].x) * 0.5) * canvas.width,
+          okY: ((lms[4].y + lms[8].y) * 0.5) * canvas.height,
         });
       }
     }
@@ -143,25 +292,48 @@ hands.onResults((results) => {
 
   if (inRoiHands.length === 0) {
     state = "IDLE";
-    palmHistory = [];
     prevTwoHandsDist = null;
+    smoothOkDist = null;
+    okZoomActive = false;
   } else {
-    if (inRoiHands.length === 2) {
-      const dx = inRoiHands[0].palmX - inRoiHands[1].palmX;
-      const dy = inRoiHands[0].palmY - inRoiHands[1].palmY;
-      const dist = Math.hypot(dx, dy);
-
-      if (state === "ACTIVE" && prevTwoHandsDist !== null) {
-        const diff = dist - prevTwoHandsDist;
-        if (diff > 35) {
-          dynamicEvent = "ZOOM_IN (雙手張開)";
-        } else if (diff < -35) {
-          dynamicEvent = "ZOOM_OUT (雙手合攏)";
+    // 雙手 OK 縮放：兩手都比 OK 才啟用，優先於捲動/切卡兩隔離模式
+    const bothOk = inRoiHands.length === 2 && inRoiHands.every((h) => h.gesture === "OK");
+    if (bothOk) {
+      // 雙 OK 時立刻關閉捲動與切卡模式，改縮放避免位移誤捲/誤切
+      stopAllModes();
+      const dist = Math.hypot(inRoiHands[0].okX - inRoiHands[1].okX,
+                              inRoiHands[0].okY - inRoiHands[1].okY);
+      if (state === "ACTIVE") {
+        lastActiveTime = now; // 縮放中不逾時退出
+        if (smoothOkDist === null) {
+          smoothOkDist = dist;
+          prevTwoHandsDist = dist;
+          if (!okZoomActive) {
+            okZoomActive = true;
+            triggerCount += 1;
+            countLabel.textContent = String(triggerCount);
+            logBanner.textContent = "雙手 OK 縮放中：兩手拉開放大、靠攏縮小，放開任一手停止。";
+          }
+        } else {
+          smoothOkDist += (dist - smoothOkDist) * 0.4; // EMA 防抖
+          const ratio = smoothOkDist / (prevTwoHandsDist || smoothOkDist);
+          if (Math.abs(ratio - 1) > 0.004) { // 死區：微抖不縮放
+            const clamped = Math.max(0.92, Math.min(1.08, ratio)); // 每幀限速
+            zoomScale = Math.max(0.5, Math.min(3, zoomScale * clamped));
+            const z = document.getElementById("zoomContent");
+            if (z) z.style.transform = `scale(${zoomScale})`;
+            lastCommand = ratio > 1 ? "TWO_HAND_SPREAD" : "TWO_HAND_CLOSE";
+            lastCommandTime = now;
+          }
+          prevTwoHandsDist = smoothOkDist;
         }
       }
-      prevTwoHandsDist = dist;
     } else {
+      smoothOkDist = null;
       prevTwoHandsDist = null;
+      okZoomActive = false;
+      const twoHandEvent = handleTwoHand(inRoiHands, now);
+      if (twoHandEvent && twoHandEvent !== "STOP") dynamicEvent = twoHandEvent;
     }
 
     const primary = inRoiHands[0];
@@ -170,9 +342,15 @@ hands.onResults((results) => {
         ? `2 HANDS (${inRoiHands[0].gesture} + ${inRoiHands[1].gesture})`
         : `${primary.side}: ${primary.gesture}`;
 
-    if (state === "ACTIVE" && !dynamicEvent && inRoiHands.length === 1) {
-      dynamicEvent = detectSwipe(primary.palmX, now);
+    // 指令分工（動作隔離、互不搶）：左張掌＋右 OK=只上下捲動；左 OK＋右張掌=只左右切卡；
+    // 右手 PINCH=確認（任一模式 ON 或單手皆可）；雙手 OK=縮放；其餘動作不觸發移動指令。
+    // OK 永不當捏合，避免移動/縮放被確認搶走。
+    if (state === "ACTIVE" && !dynamicEvent && !bothOk) {
+      const rightHand = inRoiHands.find((h) => h.side === "Right");
+      const pinchHand = (scrollOn || cardOn) ? rightHand : (inRoiHands.length === 1 ? primary : null);
+      if (pinchHand && pinchHand.gesture === "PINCH" && !pinchWasActive) dynamicEvent = "PINCH";
     }
+    pinchWasActive = inRoiHands.some((h) => h.gesture === "PINCH");
 
     if (state === "IDLE") {
       if (inRoiHands.some((h) => h.gesture === "OPEN_PALM")) {
@@ -186,36 +364,60 @@ hands.onResults((results) => {
       } else if (now - armStartTime >= ARM_HOLD_MS) {
         state = "ACTIVE";
         lastActiveTime = now;
-        palmHistory = [];
-        logBanner.textContent = "已進入操作模式 (ACTIVE)！支援單手揮動／比耶、雙手張合縮放，握拳退出。";
+            logBanner.textContent = "已進入操作模式！動作隔離：捲動＝左手張掌開關＋右手 OK 上下移（只捲動、左右不切卡）；切卡＝左手 OK 開關＋右手張掌左右移累積滿 110px（往右切下一張、往左切上一張，不用甩，只切卡、上下不捲動）。右手捏合確認，雙手都比 OK 拉開/靠攏縮放，左手握拳/放下停止。";
       }
     } else if (state === "ACTIVE") {
-      if (inRoiHands.some((h) => h.gesture === "FIST")) {
+      if (!scrollOn && !cardOn && inRoiHands.some((h) => h.gesture === "FIST")) {
         state = "IDLE";
         logBanner.textContent = "偵測到握拳停止手勢，已退回待機 (IDLE)。";
       } else if (now - lastActiveTime > IDLE_TIMEOUT_MS) {
         state = "IDLE";
         logBanner.textContent = "操作逾時，已自動退回待機 (IDLE)。";
-      } else if (dynamicEvent || primary.gesture === "PEACE") {
-        const cmd = dynamicEvent || primary.gesture;
+      } else if (dynamicEvent) {
+        const cmd = dynamicEvent;
         triggerCount += 1;
         countLabel.textContent = String(triggerCount);
-        state = "COOLDOWN";
-        cooldownEndTime = now + COOLDOWN_MS;
-        logBanner.textContent = `成功觸發指令：【${cmd}】（累計 ${triggerCount} 次）`;
+        // 切卡是累積位移連續控制，不進冷卻、不重置錨點；只有捏合確認進冷卻防連發
+        if (!cmd.startsWith("SWIPE")) {
+          state = "COOLDOWN";
+          cooldownEndTime = now + COOLDOWN_MS;
+        }
+        lastActiveTime = now;
+        lastCommand = cmd;
+        lastCommandTime = now;
+        applyWebCommand(cmd);
+        logBanner.textContent = `成功觸發指令：【${cmd}】（累計 ${triggerCount} 次）已操作網頁示範區`;
       }
     } else if (state === "COOLDOWN") {
       if (now >= cooldownEndTime) {
         state = "ACTIVE";
         lastActiveTime = now;
-        palmHistory = [];
-      }
+          }
     }
   }
 
   stateLabel.textContent = state;
-  gestureLabel.textContent = dynamicEvent || displayGesture;
+  gestureLabel.textContent = okZoomActive
+    ? `雙手 OK 縮放中 · ${zoomScale.toFixed(2)}x（拉開放大／靠攏縮小）`
+    : scrollOn
+    ? rightMoving ? `捲動模式：左手張掌開關＋右手 OK 上下捲動中（左右不切卡）` : `捲動模式 ON · 右手比 OK 上下移捲動`
+    : cardOn
+    ? rightMoving ? `切卡模式：左手 OK 開關＋右手張掌左右移 · 切卡累積 ${Math.round(horizAccum)}/${CARD_SWITCH_PX}px（往右下一張／往左上一張，上下不捲動）` : `切卡模式 ON · 右手張掌左右移切卡`
+    : (dynamicEvent || displayGesture);
 
+  if (commandLabel)
+    commandLabel.textContent =
+      dynamicEvent || (now - lastCommandTime < 2000 ? lastCommand : "—");
+  if (zoomLabel) zoomLabel.textContent = zoomScale.toFixed(2) + "x";
+  if (scrollLabel) scrollLabel.textContent = String(scrollOffset);
+  // 縮放示意框與捲動條
+  const zw = 120 * zoomScale, zh = 68 * zoomScale;
+  ctx.strokeStyle = "#f59e0b"; ctx.lineWidth = 2;
+  ctx.strokeRect(canvas.width - zw - 16, 16, zw, zh);
+  ctx.fillStyle = "#f59e0b"; ctx.font = "13px sans-serif";
+  ctx.fillText("ZOOM " + zoomScale.toFixed(2) + "x", canvas.width - zw - 12, 32);
+  const barY = 90 + ((scrollOffset % 360) + 360) % 360;
+  ctx.fillStyle = "#38bdf8"; ctx.fillRect(canvas.width - 14, barY, 6, 60);
   ctx.strokeStyle = STATE_COLOR[state] || "#9ca3af";
   ctx.lineWidth = state === "ACTIVE" ? 4 : 2.5;
   ctx.strokeRect(roi.x, roi.y, roi.w, roi.h);
@@ -276,8 +478,8 @@ btnStop.addEventListener("click", stopCamera);
 btnReset.addEventListener("click", () => {
   state = "IDLE";
   triggerCount = 0;
-  palmHistory = [];
   prevTwoHandsDist = null;
+  zoomScale = 1.0; scrollOffset = 0; confirmCount = 0; selectCard(0); const _z=document.getElementById("zoomContent"); if(_z)_z.style.transform="scale(1)"; const _cl=document.getElementById("confirmLabel"); if(_cl)_cl.textContent="0"; demoCards().forEach(c=>c.classList.remove("confirmed")); pinchWasActive = false; stopAllModes();
   stateLabel.textContent = "IDLE";
   gestureLabel.textContent = "NONE";
   countLabel.textContent = "0";
