@@ -93,7 +93,6 @@ const ARM_HOLD_MS = 600;
 const COOLDOWN_MS = 800;
 const IDLE_TIMEOUT_MS = 6000;
 
-const roi = { x: 200, y: 60, w: 560, h: 420 };
 const STATE_COLOR = {
   IDLE: "#9ca3af",
   ARMING: "#facc15",
@@ -101,15 +100,284 @@ const STATE_COLOR = {
   COOLDOWN: "#38bdf8",
 };
 
-const hands = new Hands({
-  locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/${file}`,
+// ROI 可調整（攝影機小視訊上操作）：正規化座標存 localStorage，換顯示尺寸不跑位
+const ROI_DEFAULT = { type: "rect", rect: { x: 0.25, y: 120/720, w: 0.5, h: 480/720 }, polygon: [] };
+let roiData = loadRoi();
+let roiMode = "rect"; // "rect" | "polygon"
+let roiDrag = null;   // {start:{x,y}, current:{x,y}} 正規化
+let roiDraft = [];    // 多邊形草稿頂點（正規化）
+let roiHover = null;
+function clamp01(v){ return Math.max(0, Math.min(1, v)); }
+function loadRoi(){
+  try{
+    const raw = localStorage.getItem("no2-demo-roi");
+    if(!raw) return JSON.parse(JSON.stringify(ROI_DEFAULT));
+    const d = JSON.parse(raw);
+    if(d && d.type === "polygon" && Array.isArray(d.polygon) && d.polygon.length >= 3)
+      return { type:"polygon", rect:{...ROI_DEFAULT.rect}, polygon:d.polygon.map(pt=>({x:clamp01(pt.x),y:clamp01(pt.y)})) };
+    if(d && d.rect && d.rect.w > 0.02 && d.rect.h > 0.02)
+      return { type:"rect", rect:{x:clamp01(d.rect.x),y:clamp01(d.rect.y),w:clamp01(d.rect.w),h:clamp01(d.rect.h)}, polygon:[] };
+  }catch(e){}
+  return JSON.parse(JSON.stringify(ROI_DEFAULT));
+}
+function saveRoi(){ try{ localStorage.setItem("no2-demo-roi", JSON.stringify(roiData)); }catch(e){} }
+function roiRectPx(){ const r=roiData.rect; return {x:r.x*canvas.width,y:r.y*canvas.height,w:r.w*canvas.width,h:r.h*canvas.height}; }
+function roiBBoxPx(){
+  if(roiData.type==="polygon" && roiData.polygon.length>=3){
+    const xs=roiData.polygon.map(pt=>pt.x*canvas.width), ys=roiData.polygon.map(pt=>pt.y*canvas.height);
+    return {x:Math.min(...xs),y:Math.min(...ys),w:Math.max(...xs)-Math.min(...xs),h:Math.max(...ys)-Math.min(...ys)};
+  }
+  return roiRectPx();
+}
+function pointInPolygon(x,y,pts){
+  let inside=false;
+  for(let i=0,j=pts.length-1;i<pts.length;j=i++){
+    const xi=pts[i].x*canvas.width, yi=pts[i].y*canvas.height;
+    const xj=pts[j].x*canvas.width, yj=pts[j].y*canvas.height;
+    if(((yi>y)!==(yj>y)) && (x < (xj-xi)*(y-yi)/(yj-yi)+xi)) inside=!inside;
+  }
+  return inside;
+}
+// 掌心中心（手腕0＋中指根9中點）在 ROI 內才觸發，手指壓線不失效
+function palmInsideRoi(palmX,palmY){
+  if(roiData.type==="polygon" && roiData.polygon.length>=3) return pointInPolygon(palmX,palmY,roiData.polygon);
+  const r=roiRectPx();
+  return palmX>=r.x && palmX<=r.x+r.w && palmY>=r.y && palmY<=r.y+r.h;
+}
+function drawRoi(){
+  ctx.save();
+  ctx.strokeStyle = STATE_COLOR[state] || "#9ca3af";
+  ctx.lineWidth = state === "ACTIVE" ? 4 : 2.5;
+  if(roiData.type==="polygon" && roiData.polygon.length>=3){
+    ctx.beginPath();
+    roiData.polygon.forEach((pt,i)=>{ const x=pt.x*canvas.width,y=pt.y*canvas.height; i?ctx.lineTo(x,y):ctx.moveTo(x,y); });
+    ctx.closePath(); ctx.stroke();
+    ctx.fillStyle="#facc15";
+    roiData.polygon.forEach(pt=>{ ctx.beginPath(); ctx.arc(pt.x*canvas.width,pt.y*canvas.height,4,0,2*Math.PI); ctx.fill(); });
+  } else {
+    const r=roiRectPx(); ctx.strokeRect(r.x,r.y,r.w,r.h);
+  }
+  // 拖曳預覽（黃框＋尺寸，寬高至少 40px 才套用）
+  if(roiDrag){
+    const x1=Math.min(roiDrag.start.x,roiDrag.current.x)*canvas.width, x2=Math.max(roiDrag.start.x,roiDrag.current.x)*canvas.width;
+    const y1=Math.min(roiDrag.start.y,roiDrag.current.y)*canvas.height, y2=Math.max(roiDrag.start.y,roiDrag.current.y)*canvas.height;
+    ctx.strokeStyle="#facc15"; ctx.lineWidth=2; ctx.setLineDash([6,4]); ctx.strokeRect(x1,y1,x2-x1,y2-y1); ctx.setLineDash([]);
+    ctx.fillStyle="#facc15"; ctx.font="13px sans-serif";
+    ctx.fillText(`ROI ${Math.round(x2-x1)}x${Math.round(y2-y1)}${(x2-x1<40||y2-y1<40)?" (min 40)":""}`, x1+4, Math.max(14,y1-6));
+  }
+  // 多邊形草稿預覽（黃點連線＋游標輔助線）
+  if(roiMode==="polygon" && roiDraft.length){
+    ctx.strokeStyle="#facc15"; ctx.lineWidth=2; ctx.beginPath();
+    roiDraft.forEach((pt,i)=>{ const x=pt.x*canvas.width,y=pt.y*canvas.height; i?ctx.lineTo(x,y):ctx.moveTo(x,y); });
+    if(roiDraft.length>=3) ctx.closePath();
+    ctx.stroke();
+    if(roiHover){ const last=roiDraft[roiDraft.length-1]; ctx.strokeStyle="#22d3ee"; ctx.beginPath(); ctx.moveTo(last.x*canvas.width,last.y*canvas.height); ctx.lineTo(roiHover.x*canvas.width,roiHover.y*canvas.height); ctx.stroke(); }
+    ctx.fillStyle="#facc15";
+    roiDraft.forEach(pt=>{ ctx.beginPath(); ctx.arc(pt.x*canvas.width,pt.y*canvas.height,5,0,2*Math.PI); ctx.fill(); });
+    ctx.font="13px sans-serif"; ctx.fillText(`多邊形 ${roiDraft.length} 點，Enter/雙擊確認`, 10, canvas.height-12);
+  }
+  ctx.fillStyle="rgba(9,12,16,.72)"; ctx.fillRect(canvas.width-168, canvas.height-30, 160, 22);
+  ctx.fillStyle="#cbd5e1"; ctx.font="12px sans-serif";
+  ctx.fillText(roiMode==="polygon" ? "ROI: POLYGON (P切換)" : "ROI: RECT 拖曳調整", canvas.width-160, canvas.height-15);
+  ctx.restore();
+}
+function drawRoiOnly(){ if(!stream){ ctx.clearRect(0,0,canvas.width,canvas.height); ctx.fillStyle="#090c10"; ctx.fillRect(0,0,canvas.width,canvas.height); drawRoi(); } }
+function canvasNormPoint(e){
+  const rect=canvas.getBoundingClientRect();
+  return { x:clamp01((e.clientX-rect.left)/rect.width), y:clamp01((e.clientY-rect.top)/rect.height) };
+}
+function resetRoi(){
+  roiData=JSON.parse(JSON.stringify(ROI_DEFAULT)); roiMode="rect"; roiDraft=[]; roiDrag=null; roiHover=null;
+  saveRoi(); drawRoiOnly();
+  logBanner.textContent="ROI 已重設為預設矩形並存檔（localStorage）。";
+}
+function confirmPolygon(){
+  if(roiDraft.length<3){ logBanner.textContent="多邊形需要至少 3 個點，請繼續點選。"; return; }
+  roiData={type:"polygon",rect:{...ROI_DEFAULT.rect},polygon:[...roiDraft]};
+  roiDraft=[]; saveRoi(); drawRoiOnly();
+  logBanner.textContent="ROI 多邊形已套用並存檔（localStorage），掌心中心在框內才觸發。";
+}
+canvas.addEventListener("pointerdown",(e)=>{
+  const pt=canvasNormPoint(e);
+  if(e.button===2){ resetRoi(); return; }
+  if(e.button!==0) return;
+  canvas.setPointerCapture && e.pointerId!==undefined && canvas.setPointerCapture(e.pointerId);
+  if(roiMode==="polygon"){ roiDraft.push(pt); drawRoiOnly(); }
+  else roiDrag={start:pt,current:pt};
 });
-hands.setOptions({
-  maxNumHands: 2,
-  modelComplexity: 1,
-  minDetectionConfidence: 0.55,
-  minTrackingConfidence: 0.5,
+canvas.addEventListener("pointermove",(e)=>{
+  const pt=canvasNormPoint(e); roiHover=pt;
+  if(roiDrag){ roiDrag.current=pt; drawRoiOnly(); }
+  else if(roiMode==="polygon" && roiDraft.length) drawRoiOnly();
 });
+canvas.addEventListener("pointerup",(e)=>{
+  if(!roiDrag) return;
+  const pt=canvasNormPoint(e); roiDrag.current=pt;
+  const x1=Math.min(roiDrag.start.x,pt.x), x2=Math.max(roiDrag.start.x,pt.x);
+  const y1=Math.min(roiDrag.start.y,pt.y), y2=Math.max(roiDrag.start.y,pt.y);
+  roiDrag=null;
+  if((x2-x1)*canvas.width>=40 && (y2-y1)*canvas.height>=40){
+    roiData={type:"rect",rect:{x:x1,y:y1,w:x2-x1,h:y2-y1},polygon:[]};
+    saveRoi(); logBanner.textContent="ROI 矩形已套用並存檔（localStorage），掌心中心在框內才觸發。";
+  } else logBanner.textContent="ROI 太小（寬高至少 40px），未套用。";
+  drawRoiOnly();
+});
+canvas.addEventListener("dblclick",(e)=>{ if(roiMode==="polygon"){ e.preventDefault(); confirmPolygon(); } });
+canvas.addEventListener("contextmenu",(e)=>{ e.preventDefault(); resetRoi(); });
+window.addEventListener("keydown",(e)=>{
+  if(e.target && /INPUT|TEXTAREA/.test(e.target.tagName)) return;
+  const k=e.key.toLowerCase();
+  if(k==="p"){ roiMode = roiMode==="polygon" ? "rect" : "polygon"; roiDraft=[]; roiDrag=null; drawRoiOnly(); logBanner.textContent = roiMode==="polygon" ? "ROI 多邊形模式：在小視訊逐點點選，Enter 或雙擊確認，右鍵/C 重設。" : "ROI 矩形模式：在小視訊拖曳畫框，右鍵/C 重設。"; }
+  else if(k==="c") resetRoi();
+  else if(e.key==="Enter" && roiMode==="polygon") confirmPolygon();
+});
+drawRoiOnly();
+
+// 攝影機小視窗大小：拖曳左上角縮放（右下錨定、維持 16:9），存 localStorage
+// ROI 為正規化座標且 canvas 內部解析度固定 960x540，視窗大小改變 ROI 不跑位
+const pipEl = document.querySelector(".stage.pip");
+const pipResizeEl = document.getElementById("pipResize");
+const PIP_MIN_W = 160, PIP_MAX_W = 720;
+function clampPipWidth(w){
+  const maxW = Math.min(PIP_MAX_W, window.innerWidth - 32, (window.innerHeight - 32) * 16 / 9);
+  return Math.round(Math.max(PIP_MIN_W, Math.min(Math.max(PIP_MIN_W, maxW), w)));
+}
+function applyPipWidth(w, save){
+  if(!pipEl) return;
+  const width = clampPipWidth(w);
+  pipEl.style.setProperty("--pip-w", width + "px");
+  if(save){ try{ localStorage.setItem("no2-demo-camera-size", String(width)); }catch(e){} }
+  drawRoiOnly();
+  return width;
+}
+try{
+  const savedPipW = parseFloat(localStorage.getItem("no2-demo-camera-size"));
+  if(savedPipW > 0) applyPipWidth(savedPipW, false);
+}catch(e){}
+if(pipResizeEl && pipEl){
+  let pipResizeDrag = null; // {startX,startY,startW}
+  pipResizeEl.addEventListener("pointerdown",(e)=>{
+    if(e.button !== 0) return;
+    e.preventDefault(); e.stopPropagation(); // 不觸發 ROI 拖曳
+    pipResizeDrag = { startX:e.clientX, startY:e.clientY, startW:pipEl.getBoundingClientRect().width };
+    pipResizeEl.setPointerCapture && e.pointerId !== undefined && pipResizeEl.setPointerCapture(e.pointerId);
+    document.body.classList.add("pip-resizing");
+  });
+  pipResizeEl.addEventListener("pointermove",(e)=>{
+    if(!pipResizeDrag) return;
+    e.preventDefault(); e.stopPropagation();
+    // 左上角往左/上拖 = 放大，往右/下拖 = 縮小；取水平與垂直換算較大者維持跟手
+    const dwFromX = pipResizeDrag.startX - e.clientX;
+    const dwFromY = (pipResizeDrag.startY - e.clientY) * 16 / 9;
+    const dw = Math.abs(dwFromX) >= Math.abs(dwFromY) ? dwFromX : dwFromY;
+    applyPipWidth(pipResizeDrag.startW + dw, false);
+  });
+  const endPipResize = (e)=>{
+    if(!pipResizeDrag) return;
+    pipResizeDrag = null;
+    document.body.classList.remove("pip-resizing");
+    const w = applyPipWidth(pipEl.getBoundingClientRect().width, true);
+    logBanner.textContent = `攝影機視窗大小已調整為 ${w}x${Math.round(w*9/16)} 並存檔（localStorage），ROI 位置不變。`;
+  };
+  pipResizeEl.addEventListener("pointerup", endPipResize);
+  pipResizeEl.addEventListener("pointercancel", endPipResize);
+  pipResizeEl.addEventListener("dblclick",(e)=>{
+    e.preventDefault(); e.stopPropagation();
+    try{ localStorage.removeItem("no2-demo-camera-size"); }catch(err){}
+    pipEl.style.removeProperty("--pip-w");
+    drawRoiOnly();
+    logBanner.textContent = "攝影機視窗大小已重設為預設，ROI 位置不變。";
+  });
+  pipResizeEl.addEventListener("contextmenu",(e)=>{ e.preventDefault(); e.stopPropagation(); });
+}
+
+// 攝影機小視窗拖動：拖標題列移動位置，存 localStorage，不超出畫面
+// 與 ROI 拖曳（canvas）/縮放（左上角把手）分開：標題列事件 stopPropagation
+const pipDragEl = document.getElementById("pipDrag");
+const PIP_POS_KEY = "no2-demo-camera-pos";
+function clampPipPos(x, y){
+  const r = pipEl.getBoundingClientRect();
+  const maxX = Math.max(0, window.innerWidth - r.width);
+  const maxY = Math.max(0, window.innerHeight - r.height);
+  return { x: Math.round(Math.max(0, Math.min(maxX, x))), y: Math.round(Math.max(0, Math.min(maxY, y))) };
+}
+function applyPipPos(x, y, save){
+  if(!pipEl) return null;
+  const pos = clampPipPos(x, y);
+  pipEl.style.setProperty("left", pos.x + "px", "important");
+  pipEl.style.setProperty("top", pos.y + "px", "important");
+  pipEl.style.setProperty("right", "auto", "important");
+  pipEl.style.setProperty("bottom", "auto", "important");
+  if(save){ try{ localStorage.setItem(PIP_POS_KEY, JSON.stringify(pos)); }catch(e){} }
+  return pos;
+}
+function resetPipPos(){
+  if(!pipEl) return;
+  ["left","top","right","bottom"].forEach(k=>pipEl.style.removeProperty(k));
+  try{ localStorage.removeItem(PIP_POS_KEY); }catch(e){}
+}
+try{
+  const savedPos = JSON.parse(localStorage.getItem(PIP_POS_KEY) || "null");
+  if(savedPos && isFinite(savedPos.x) && isFinite(savedPos.y)) applyPipPos(savedPos.x, savedPos.y, false);
+}catch(e){}
+if(pipDragEl && pipEl){
+  let pipDrag = null; // {offsetX, offsetY}
+  pipDragEl.addEventListener("pointerdown",(e)=>{
+    if(e.button !== 0) return;
+    e.preventDefault(); e.stopPropagation(); // 不觸發 ROI 拖曳
+    const r = pipEl.getBoundingClientRect();
+    pipDrag = { offsetX: e.clientX - r.left, offsetY: e.clientY - r.top };
+    pipDragEl.setPointerCapture && e.pointerId !== undefined && pipDragEl.setPointerCapture(e.pointerId);
+    document.body.classList.add("pip-dragging");
+  });
+  pipDragEl.addEventListener("pointermove",(e)=>{
+    if(!pipDrag) return;
+    e.preventDefault(); e.stopPropagation();
+    applyPipPos(e.clientX - pipDrag.offsetX, e.clientY - pipDrag.offsetY, false);
+  });
+  const endPipDrag = (e)=>{
+    if(!pipDrag) return;
+    pipDrag = null;
+    document.body.classList.remove("pip-dragging");
+    const r = pipEl.getBoundingClientRect();
+    const pos = applyPipPos(r.left, r.top, true);
+    logBanner.textContent = `攝影機視窗已移動到 (${pos.x}, ${pos.y}) 並存檔（localStorage），ROI 位置不變。`;
+  };
+  pipDragEl.addEventListener("pointerup", endPipDrag);
+  pipDragEl.addEventListener("pointercancel", endPipDrag);
+  pipDragEl.addEventListener("dblclick",(e)=>{
+    e.preventDefault(); e.stopPropagation();
+    resetPipPos();
+    logBanner.textContent = "攝影機視窗已回到右下角預設位置。";
+  });
+  pipDragEl.addEventListener("contextmenu",(e)=>{ e.preventDefault(); e.stopPropagation(); });
+}
+window.addEventListener("resize",()=>{
+  // 視窗變小導致 PiP 超出畫面時夾回範圍（不覆寫使用者存的大小偏好以外的邏輯）
+  if(pipEl && pipEl.style.getPropertyValue("--pip-w"))
+    applyPipWidth(parseFloat(pipEl.style.getPropertyValue("--pip-w")), false);
+  if(pipEl && pipEl.style.getPropertyValue("left")){
+    const r = pipEl.getBoundingClientRect();
+    applyPipPos(r.left, r.top, false); // 夾回畫面內，不覆寫存檔偏好
+  }
+});
+let hands = null;
+try {
+  if (typeof Hands === "undefined") throw new Error("MediaPipe Hands 未載入（CDN 連線失敗），請重新整理頁面。");
+  hands = new Hands({
+    locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/${file}`,
+  });
+  hands.setOptions({
+    maxNumHands: 2,
+    modelComplexity: 1,
+    minDetectionConfidence: 0.55,
+    minTrackingConfidence: 0.5,
+  });
+} catch (err) {
+  hands = null;
+  logBanner.textContent = `手部辨識模型載入失敗：${err.message} ROI 仍可調整，鏡頭無法啟動辨識。`;
+  console.error(err);
+}
 
 function fingerExtended(lms, tip, pip) {
   // 伸直判定放寬：指尖比 PIP 關節離手腕遠，或指尖明顯高於 PIP 都算，
@@ -222,7 +490,7 @@ function handleTwoHand(handsInRoi, now){
 let prevFrameTime = performance.now();
 let smoothFps = 0;
 
-hands.onResults((results) => {
+if (hands) hands.onResults((results) => {
   const now = performance.now();
   const dt = now - prevFrameTime;
   if (dt > 0) {
@@ -251,11 +519,7 @@ hands.onResults((results) => {
       const palmX = ((lms[0].x + lms[9].x) * 0.5) * canvas.width;
       const palmY = ((lms[0].y + lms[9].y) * 0.5) * canvas.height;
 
-      const inside =
-        palmX >= roi.x &&
-        palmX <= roi.x + roi.w &&
-        palmY >= roi.y &&
-        palmY <= roi.y + roi.h;
+      const inside = palmInsideRoi(palmX, palmY);
 
       ctx.beginPath();
       ctx.arc(palmX, palmY, 7, 0, 2 * Math.PI);
@@ -418,14 +682,13 @@ hands.onResults((results) => {
   ctx.fillText("ZOOM " + zoomScale.toFixed(2) + "x", canvas.width - zw - 12, 32);
   const barY = 90 + ((scrollOffset % 360) + 360) % 360;
   ctx.fillStyle = "#38bdf8"; ctx.fillRect(canvas.width - 14, barY, 6, 60);
-  ctx.strokeStyle = STATE_COLOR[state] || "#9ca3af";
-  ctx.lineWidth = state === "ACTIVE" ? 4 : 2.5;
-  ctx.strokeRect(roi.x, roi.y, roi.w, roi.h);
+  drawRoi();
 
   if (state === "ARMING") {
     const ratio = Math.min(1, (now - armStartTime) / ARM_HOLD_MS);
+    const bb = roiBBoxPx();
     ctx.fillStyle = "#facc15";
-    ctx.fillRect(roi.x, roi.y - 12, roi.w * ratio, 6);
+    ctx.fillRect(bb.x, Math.max(0, bb.y - 12), bb.w * ratio, 6);
   }
 });
 
@@ -434,6 +697,7 @@ async function processLoop() {
   if (video.readyState >= 2 && !isProcessing) {
     isProcessing = true;
     try {
+      if (!hands) throw new Error("手部辨識模型未載入，請重新整理頁面。");
       await hands.send({ image: video });
     } catch (err) {
       logBanner.textContent = `模型推論異常：${err.message}`;
@@ -445,6 +709,8 @@ async function processLoop() {
 }
 
 async function startCamera() {
+  if (!hands) { logBanner.textContent = "手部辨識模型未載入（CDN 連線失敗），無法開啟鏡頭辨識，請重新整理頁面。"; return; }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { logBanner.textContent = "此瀏覽器不支援攝影機（需 HTTPS 與 getUserMedia），無法開啟鏡頭。"; return; }
   try {
     stream = await navigator.mediaDevices.getUserMedia({
       video: { width: 960, height: 540, facingMode: "user" },
@@ -457,7 +723,7 @@ async function startCamera() {
     logBanner.textContent = "雙手辨識模型已啟動，請將單手或雙手伸入框內測試。";
     processLoop();
   } catch (err) {
-    logBanner.textContent = `無法開啟攝影機：${err.message}`;
+    logBanner.textContent = `無法開啟攝影機：${err.name ? err.name + "：" : ""}${err.message}（請確認已允許攝影機權限、沒有其他程式占用鏡頭）`;
   }
 }
 
