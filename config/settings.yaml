@@ -7,14 +7,15 @@ camera:
   min_detection_confidence: 0.45
   min_tracking_confidence: 0.15
 roi:
+  # 手改 rect/polygon 即可生效（與 *_norm 不一致時以 rect/polygon 為準，存檔時自動同步 *_norm）
   rect:
-  - 3
-  - 53
-  - 641
-  - 440
+  - 320
+  - 120
+  - 960
+  - 600
   polygon: []
   reference_size: [1280, 720]
-  rect_norm: [0.00234, 0.07361, 0.50078, 0.61111]
+  rect_norm: [0.25, 0.16667, 0.75, 0.83333]
   polygon_norm: []
 temporal:
   hold_frames: 4
@@ -28,3 +29,14 @@ fsm:
   cooldown_sec: 0.75
   idle_timeout_sec: 6.0
   missing_frame_tolerance: 6
+# Demo-identical gestures (docs/app.js): action isolation, two modes.
+demo_gestures:
+  modifier_hold_sec: 0.25   # left switch hold to turn a mode ON
+  switch_grace_sec: 0.35    # brief switch loss tolerated
+  card_switch_px: 110.0     # right palm accumulated px (960px reference)
+  ema: 0.28
+  deadzone_px: 2.5
+  card_pause_sec: 0.60
+  pinch_cooldown_sec: 0.80
+  scroll_px_per_tick: 20.0  # demo scroll px per system wheel tick
+  zoom_step_ratio: 1.10     # both-OK distance ratio per Ctrl +/- step

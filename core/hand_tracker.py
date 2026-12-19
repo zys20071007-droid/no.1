@@ -1,5 +1,7 @@
 import os
 import time
+import shutil
+import urllib.request
 import cv2
 from core.paths import PROJECT_ROOT, resolve_path
 import mediapipe as mp
@@ -25,17 +27,43 @@ class HandTracker:
         model_path=None,
     ):
         model_path = str(resolve_path(model_path or PROJECT_ROOT / "models" / "hand_landmarker.task"))
-        if not os.path.exists(model_path):
-            raise FileNotFoundError(
-                f"找不到模型檔：{model_path}\n"
-                "請先執行以下指令下載：\n"
-                'New-Item -ItemType Directory -Force -Path "models" | Out-Null; '
-                'Invoke-WebRequest -Uri "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task" -OutFile "models\\hand_landmarker.task"'
-            )
+        if not self._model_looks_valid(model_path):
+            self._download_model(model_path)
 
         min_detection_confidence=max(0.0,min(1.0,min_detection_confidence))
         min_tracking_confidence=max(0.0,min(1.0,min_tracking_confidence))
         max_num_hands=max(1,int(max_num_hands))
+        try:
+            self.landmarker = self._create_landmarker(
+                model_path, max_num_hands,
+                min_detection_confidence, min_tracking_confidence)
+        except Exception as first_exc:
+            # Self-heal: a truncated/corrupt model left by an interrupted
+            # download must not brick every later start. Drop it, fetch a
+            # fresh copy once, and retry; only then fail friendly.
+            print(f"模型檔無法載入（{first_exc}），刪除壞檔並重新下載一次...")
+            try:
+                if os.path.exists(model_path):
+                    os.remove(model_path)
+            except OSError:
+                pass
+            self._download_model(model_path)
+            try:
+                self.landmarker = self._create_landmarker(
+                    model_path, max_num_hands,
+                    min_detection_confidence, min_tracking_confidence)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"模型檔重新下載後仍無法載入（{exc}）。\n"
+                    "請刪除後重跑程式會自動再試，或手動下載：\n"
+                    f"  {self.MODEL_URL}\n"
+                    f"存到：{model_path}"
+                ) from exc
+        self._last_ts_ms = 0
+
+    @staticmethod
+    def _create_landmarker(model_path, max_num_hands,
+                           min_detection_confidence, min_tracking_confidence):
         base_options = python.BaseOptions(model_asset_path=model_path)
         options = vision.HandLandmarkerOptions(
             base_options=base_options,
@@ -46,8 +74,56 @@ class HandTracker:
             min_hand_presence_confidence=min_detection_confidence,
             min_tracking_confidence=min_tracking_confidence,
         )
-        self.landmarker = vision.HandLandmarker.create_from_options(options)
-        self._last_ts_ms = 0
+        return vision.HandLandmarker.create_from_options(options)
+
+    # Real hand_landmarker.task is a multi-MB zip bundle; anything tiny or
+    # not starting with the zip magic is a truncated download / error page.
+    MIN_MODEL_BYTES = 1_000_000
+    DOWNLOAD_TIMEOUT_SEC = 30
+
+    @classmethod
+    def _model_looks_valid(cls, model_path):
+        try:
+            if os.path.getsize(model_path) < cls.MIN_MODEL_BYTES:
+                return False
+            with open(model_path, "rb") as f:
+                return f.read(2) == b"PK"
+        except OSError:
+            return False
+
+    MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/"
+                 "hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task")
+
+    @classmethod
+    def _download_model(cls, model_path):
+        """First run: fetch the model automatically, fail friendly."""
+        print(f"找不到模型檔，正在自動下載到 {model_path} ...")
+        # Per-process temp name: two first-runs must not share one .part.
+        tmp_path = f"{model_path}.{os.getpid()}.part"
+        try:
+            os.makedirs(os.path.dirname(model_path) or ".", exist_ok=True)
+            # urlopen timeout bounds connect + each read, so a stalled
+            # network fails friendly instead of hanging forever.
+            with urllib.request.urlopen(
+                    cls.MODEL_URL, timeout=cls.DOWNLOAD_TIMEOUT_SEC) as resp, \
+                    open(tmp_path, "wb") as out:
+                shutil.copyfileobj(resp, out, length=1024 * 256)
+            if not cls._model_looks_valid(tmp_path):
+                raise OSError("下載到的檔案不完整或不是模型檔")
+            os.replace(tmp_path, model_path)
+            print("模型下載完成。")
+        except Exception as exc:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+            raise RuntimeError(
+                f"模型檔下載失敗（{exc}）。\n"
+                "請確認網路後重跑程式會自動再試；或手動下載：\n"
+                f"  {cls.MODEL_URL}\n"
+                f"存到：{model_path}"
+            ) from exc
 
     def detect(self, bgr_crop):
         if bgr_crop is None or bgr_crop.size == 0 or not getattr(self,'landmarker',None):
